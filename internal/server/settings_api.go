@@ -370,10 +370,34 @@ type exportDoc struct {
 	Marks     []store.Mark      `json:"advice_marks"`
 }
 
+// exportHead is the export's top-level facts (also the change feed's meta).
+func exportHead() exportDoc {
+	return exportDoc{App: "pocket-weather", Version: Version, Exported: store.Now()}
+}
+
+// exportLocations are the places as the export writes them: all of the
+// person's (ids nil) or those among ids. The change feed loads its location
+// records here too, so the two cannot drift (changes.go).
+func (s *Server) exportLocations(ctx context.Context, uid int64, ids []int64) ([]store.Location, error) {
+	if ids == nil {
+		return s.store.ListLocations(ctx, uid)
+	}
+	return s.store.LocationsByID(ctx, uid, ids)
+}
+
+// exportDays are the diary days as the export writes them: the person's
+// whole diary (keys nil) or the days among keys ("<location_id>:<date>").
+func (s *Server) exportDays(ctx context.Context, uid int64, keys []string) ([]store.DayRecord, error) {
+	if keys == nil {
+		return s.store.AllDays(ctx, uid)
+	}
+	return s.store.DaysByKey(ctx, uid, keys)
+}
+
 func (s *Server) export(ctx context.Context, uid int64) exportDoc {
-	doc := exportDoc{App: "pocket-weather", Version: Version, Exported: store.Now()}
-	doc.Locations, _ = s.store.ListLocations(ctx, uid)
-	doc.Days, _ = s.store.AllDays(ctx, uid)
+	doc := exportHead()
+	doc.Locations, _ = s.exportLocations(ctx, uid, nil)
+	doc.Days, _ = s.exportDays(ctx, uid, nil)
 	doc.Warnings, _ = s.store.RecentWarnings(ctx, uid, "0000-01-01", "9999-12-31")
 	doc.Marks, _ = s.store.ListMarks(ctx, uid)
 	return doc

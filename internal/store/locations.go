@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 )
 
@@ -28,7 +29,25 @@ func scanLocation(sc interface{ Scan(...any) error }) (*Location, error) {
 
 // ListLocations returns one person's places, home first, then in their order.
 func (s *Store) ListLocations(ctx context.Context, uid int64) ([]Location, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+locationCols+` FROM locations WHERE user_id = ? ORDER BY is_home DESC, source = 'here' DESC, sort, name COLLATE NOCASE`, uid)
+	return s.queryLocations(ctx, uid, "")
+}
+
+// LocationsByID returns the person's places among ids, in ListLocations'
+// order; ids of anyone else's places are left out.
+func (s *Store) LocationsByID(ctx context.Context, uid int64, ids []int64) ([]Location, error) {
+	if len(ids) == 0 {
+		return []Location{}, nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return s.queryLocations(ctx, uid, ` AND id IN (`+placeholders(len(ids))+`)`, args...)
+}
+
+func (s *Store) queryLocations(ctx context.Context, uid int64, and string, args ...any) ([]Location, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+locationCols+` FROM locations WHERE user_id = ?`+and+` ORDER BY is_home DESC, source = 'here' DESC, sort, name COLLATE NOCASE`,
+		append([]any{uid}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -211,7 +230,10 @@ func scanDay(sc interface{ Scan(...any) error }) (*DayRecord, error) {
 	return &d, nil
 }
 
-// SaveDay writes a diary day (the person's note is kept).
+// SaveDay writes a diary day (the person's note is kept). A day whose
+// weather is what the diary already has is left as it is, updated_at too:
+// the check rewrites today and yesterday every 30 minutes, and only a real
+// change is a change (for the change feed as for anyone reading updated_at).
 func (s *Store) SaveDay(ctx context.Context, uid int64, d DayRecord) error {
 	if d.Pollen == nil {
 		d.Pollen = map[string]float64{}
@@ -222,7 +244,11 @@ func (s *Store) SaveDay(ctx context.Context, uid int64, d DayRecord) error {
 		ON CONFLICT(user_id, location_id, date) DO UPDATE SET code = excluded.code, t_min = excluded.t_min, t_max = excluded.t_max, precip = excluded.precip,
 		snow = excluded.snow, wind = excluded.wind, gust = excluded.gust, uv = COALESCE(excluded.uv, days.uv), sunshine_h = excluded.sunshine_h,
 		aqi = COALESCE(excluded.aqi, days.aqi), pollen = CASE WHEN excluded.pollen = '{}' THEN days.pollen ELSE excluded.pollen END,
-		updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')`,
+		updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+		WHERE days.code IS NOT excluded.code OR days.t_min IS NOT excluded.t_min OR days.t_max IS NOT excluded.t_max OR days.precip IS NOT excluded.precip
+		OR days.snow IS NOT excluded.snow OR days.wind IS NOT excluded.wind OR days.gust IS NOT excluded.gust OR days.uv IS NOT COALESCE(excluded.uv, days.uv)
+		OR days.sunshine_h IS NOT excluded.sunshine_h OR days.aqi IS NOT COALESCE(excluded.aqi, days.aqi)
+		OR days.pollen IS NOT (CASE WHEN excluded.pollen = '{}' THEN days.pollen ELSE excluded.pollen END)`,
 		uid, d.LocationID, d.Date, d.Code, nullF(d.TMin), nullF(d.TMax), nullF(d.Precip), nullF(d.Snow), nullF(d.Wind), nullF(d.Gust), nullF(d.UV), nullF(d.SunshineH), nullF(d.AQI), string(pollen))
 	return err
 }
@@ -317,7 +343,30 @@ func (s *Store) ListDays(ctx context.Context, uid, loc int64, from, to string) (
 
 // AllDays is the whole diary of a person (for the export).
 func (s *Store) AllDays(ctx context.Context, uid int64) ([]DayRecord, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+dayCols+` FROM days WHERE user_id = ? ORDER BY location_id, date`, uid)
+	return s.queryDays(ctx, uid, "")
+}
+
+// DaysByKey returns the person's diary days among keys ("<location_id>:<date>",
+// as DayRecord.Key gives them), in AllDays' order.
+func (s *Store) DaysByKey(ctx context.Context, uid int64, keys []string) ([]DayRecord, error) {
+	if len(keys) == 0 {
+		return []DayRecord{}, nil
+	}
+	args := make([]any, len(keys))
+	for i, k := range keys {
+		args[i] = k
+	}
+	return s.queryDays(ctx, uid, ` AND (`+DayKeySQL+`) IN (`+placeholders(len(keys))+`)`, args...)
+}
+
+// DayKeySQL is DayRecord.Key in SQL.
+const DayKeySQL = `location_id || ':' || date`
+
+// Key names a diary day: "<location_id>:<date>" (a day has no id of its own).
+func (d DayRecord) Key() string { return strconv.FormatInt(d.LocationID, 10) + ":" + d.Date }
+
+func (s *Store) queryDays(ctx context.Context, uid int64, and string, args ...any) ([]DayRecord, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+dayCols+` FROM days WHERE user_id = ?`+and+` ORDER BY location_id, date`, append([]any{uid}, args...)...)
 	if err != nil {
 		return nil, err
 	}

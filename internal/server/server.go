@@ -64,9 +64,14 @@ func New(cfg *config.Config, st *store.Store, log *slog.Logger, webFS fs.FS) *Se
 		resolved: map[string]resolvedURL{}}
 }
 
-// Bootstrap seeds the first admin (if configured), the owner's integration
-// settings from the environment and demo data, then starts the background work.
+// Bootstrap installs the change feed's journal, seeds the first admin (if
+// configured), the owner's integration settings from the environment and demo
+// data, then starts the background work.
 func (s *Server) Bootstrap(ctx context.Context) error {
+	// the change feed's journal and triggers, after the migrations (Open ran them)
+	if err := changeFeed.Install(ctx, s.store.DB); err != nil {
+		return err
+	}
 	if err := s.core.Start(ctx); err != nil {
 		return err
 	}

@@ -223,3 +223,8 @@ func (s *Store) CacheDelete(ctx context.Context, prefix string) error {
 	_, err := s.DB.ExecContext(ctx, `DELETE FROM cache WHERE key LIKE ? || '%'`, prefix)
 	return err
 }
+
+// placeholders is "?, ?, …" for n values.
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?, ", n), ", ")
+}

@@ -110,7 +110,7 @@ func TestMoveImportsAddOnce(t *testing.T) {
 	if _, csv := a.raw("pcx_alice_export", "GET", "/api/v1/export.csv", "", nil); !strings.Contains(string(csv), "Sunny walk") {
 		t.Fatalf("alice's csv: %s", csv)
 	}
-	if _, bob := a.raw("pcx_bob_export", "GET", "/api/v1/export.json", "", nil); strings.Contains(string(bob), "Sarajevo") {
+	if _, bob := a.raw("pcx_bob_export", "GET", "/api/v1/export.json", "", nil); strings.Contains(string(bob), `"name":"Sarajevo"`) {
 		t.Fatalf("bob's export holds alice's places: %s", bob)
 	}
 

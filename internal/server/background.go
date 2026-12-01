@@ -230,6 +230,7 @@ func (s *Server) checkAll(ctx context.Context) {
 	_ = s.store.CachePurge(ctx, "fc:", time.Now().Add(-48*time.Hour).UTC().Format(time.RFC3339Nano))
 	_ = s.store.CachePurge(ctx, "aq:", time.Now().Add(-48*time.Hour).UTC().Format(time.RFC3339Nano))
 	_ = s.store.CachePurge(ctx, "once:", time.Now().AddDate(0, 0, -30).UTC().Format(time.RFC3339Nano))
+	_ = changeFeed.Prune(ctx, s.store.DB, time.Now()) // the change feed's journal keeps 35 days, read or not
 }
 
 // round rounds for display in plain text.
