@@ -10,6 +10,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	core "github.com/abjelosevic88/pocket-homelab-core/sdk"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -79,6 +80,7 @@ func (s *Store) migrate() error {
 		}
 	}
 	sort.Strings(names)
+	dropped := false
 	for _, name := range names {
 		var exists int
 		if err := s.DB.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE name = ?`, name).Scan(&exists); err != nil {
@@ -86,6 +88,14 @@ func (s *Store) migrate() error {
 		}
 		if exists > 0 {
 			continue
+		}
+		if !dropped {
+			// the change feed's triggers name other tables: a table rebuilt
+			// here would fail while they are in; Install puts them back
+			if err := core.DropChangeTriggers(context.Background(), s.DB); err != nil {
+				return err
+			}
+			dropped = true
 		}
 		body, err := migrationFS.ReadFile("migrations/" + name)
 		if err != nil {
