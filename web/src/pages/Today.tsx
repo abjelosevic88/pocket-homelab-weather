@@ -301,12 +301,15 @@ function Days({ days, today, u }: { days: Day[]; today: string; u: Units }) {
 function AirCard({ air, today }: { air: Air; today: string }) {
   const days = air.days.filter(d => d.date >= today)
   const any = POLLEN.filter(k => days.some(d => (d.pollen[k.key] ?? 0) >= 1))
+  const src = air.stations && air.stations > 0
+    ? `${air.stations} local ${air.stations === 1 ? 'sensor' : 'sensors'}`
+    : air.source === 'model' ? 'forecast model' : ''
   return (
     <Card title="Air and pollen" sub={any.length === 0 ? 'No pollen in the air now (pollen is known in Europe only).' : undefined}>
       <div className="wx-air">
         <div className={`wx-aqi ${aqiTone(air.band)}`}>
           <span className="wx-aqi-n tnum">{air.aqi != null ? Math.round(air.aqi) : '–'}</span>
-          <span><b>{air.band ? air.band[0].toUpperCase() + air.band.slice(1) : '–'}</b><span className="muted small block-line">European air quality index now{air.pm2_5 != null ? ` · fine dust ${Math.round(air.pm2_5)} µg/m³` : ''}</span></span>
+          <span><b>{air.band ? air.band[0].toUpperCase() + air.band.slice(1) : 'Unavailable'}</b><span className="muted small block-line">European air quality index now{air.pm2_5 != null ? ` · fine dust ${Math.round(air.pm2_5)} µg/m³` : ''}{src ? ` · ${src}` : ''}</span></span>
         </div>
         <div className="wx-air-days">
           {days.map(d => (

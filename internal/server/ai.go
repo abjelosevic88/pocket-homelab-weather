@@ -104,7 +104,11 @@ func (s *Server) weatherFacts(ctx context.Context, uid int64, st store.Settings,
 					pol = append(pol, k+" "+strings.ReplaceAll(lvl, "_", " "))
 				}
 			}
-			line := fmt.Sprintf("- Air %s: %s", dayName(d.Date, today), d.Band)
+			band := d.Band
+			if band == "" {
+				band = "unavailable"
+			}
+			line := fmt.Sprintf("- Air %s: %s", dayName(d.Date, today), band)
 			if len(pol) > 0 {
 				line += "; pollen: " + strings.Join(pol, ", ")
 			}

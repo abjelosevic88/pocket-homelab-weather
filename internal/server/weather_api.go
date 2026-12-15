@@ -123,13 +123,15 @@ func daySentence(f *weather.Forecast, u units) string {
 
 // airView is air quality now and each day's worst, with pollen levels.
 type airView struct {
-	AQI     *float64          `json:"aqi"`
-	Band    string            `json:"band"`
-	PM25    *float64          `json:"pm2_5"`
-	PM10    *float64          `json:"pm10"`
-	Days    []airDay          `json:"days"`
-	Hours   []weather.AirHour `json:"hours,omitempty"`
-	Fetched string            `json:"fetched_at"`
+	AQI      *float64          `json:"aqi"`
+	Band     string            `json:"band"`
+	PM25     *float64          `json:"pm2_5"`
+	PM10     *float64          `json:"pm10"`
+	Source   string            `json:"source,omitempty"`
+	Stations int               `json:"stations,omitempty"`
+	Days     []airDay          `json:"days"`
+	Hours    []weather.AirHour `json:"hours,omitempty"`
+	Fetched  string            `json:"fetched_at"`
 }
 
 type airDay struct {
@@ -141,7 +143,7 @@ type airDay struct {
 }
 
 func airSummary(a *weather.Air, today string) airView {
-	v := airView{AQI: a.Now.AQI, PM25: a.Now.PM25, PM10: a.Now.PM10, Days: []airDay{}, Fetched: a.Fetched}
+	v := airView{AQI: a.Now.AQI, PM25: a.Now.PM25, PM10: a.Now.PM10, Source: a.Source, Stations: a.Stations, Days: []airDay{}, Fetched: a.Fetched}
 	if a.Now.AQI != nil {
 		v.Band = weather.AQIBand(*a.Now.AQI)
 	}

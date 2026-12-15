@@ -65,7 +65,7 @@ export interface Overview { places: PlaceNow[]; warnings: Warning[]; today: stri
 
 export interface AirHour { time: string; aqi: number | null; pm2_5: number | null; pm10: number | null; ozone: number | null; alder: number | null; birch: number | null; grass: number | null; mugwort: number | null; olive: number | null; ragweed: number | null }
 export interface AirDay { date: string; aqi: number | null; band: string; pollen: Record<string, number>; levels: Record<string, string> }
-export interface Air { aqi: number | null; band: string; pm2_5: number | null; pm10: number | null; days: AirDay[]; hours?: AirHour[]; fetched_at: string }
+export interface Air { aqi: number | null; band: string; pm2_5: number | null; pm10: number | null; source?: string; stations?: number; days: AirDay[]; hours?: AirHour[]; fetched_at: string }
 
 export interface Forecast {
   location: Place | null; now: Now; hours: Hour[]; days: Day[]; today: string; timezone: string; elevation: number

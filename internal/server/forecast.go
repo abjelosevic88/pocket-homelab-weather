@@ -22,7 +22,7 @@ import (
 
 const (
 	forecastTTL = 20 * time.Minute
-	airTTL      = time.Hour
+	airTTL      = 30 * time.Minute
 	nameTTL     = 30 * 24 * time.Hour
 )
 
@@ -107,7 +107,12 @@ func (s *Server) forecastAt(ctx context.Context, lat, lon float64) (*weather.For
 
 // airAt is air quality and pollen for a spot.
 func (s *Server) airAt(ctx context.Context, lat, lon float64) (*weather.Air, bool, error) {
-	return cached(ctx, s, "aq:"+spot(lat, lon), airTTL, func() (*weather.Air, error) { return s.wx.Air(ctx, lat, lon) })
+	key := "aq:" + spot(lat, lon)
+	// Drop legacy cached entries that stored an all-zero CAMS Europe outage as AQI 0.
+	if v, _, ok := stored[*weather.Air](ctx, s, key); ok && v != nil && v.Now.AQI != nil && weather.AirHourEmpty(v.Now) {
+		_ = s.store.CacheDelete(ctx, key)
+	}
+	return cached(ctx, s, key, airTTL, func() (*weather.Air, error) { return s.wx.Air(ctx, lat, lon) })
 }
 
 // forecastOf is the forecast for one of the person's places.

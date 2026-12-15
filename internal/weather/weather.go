@@ -14,17 +14,20 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // Endpoints, variables so tests can point them at a fake server.
 var (
-	ForecastURL = "https://api.open-meteo.com/v1/forecast"
-	AirURL      = "https://air-quality-api.open-meteo.com/v1/air-quality"
-	ArchiveURL  = "https://archive-api.open-meteo.com/v1/archive"
-	GeocodeURL  = "https://geocoding-api.open-meteo.com/v1/search"
-	ReverseURL  = "https://nominatim.openstreetmap.org/reverse"
+	ForecastURL        = "https://api.open-meteo.com/v1/forecast"
+	AirURL             = "https://air-quality-api.open-meteo.com/v1/air-quality"
+	SensorCommunityURL = "https://data.sensor.community/airrohr/v1/filter"
+	ArchiveURL         = "https://archive-api.open-meteo.com/v1/archive"
+	GeocodeURL         = "https://geocoding-api.open-meteo.com/v1/search"
+	ReverseURL         = "https://nominatim.openstreetmap.org/reverse"
 )
 
 // Client fetches weather.
@@ -407,9 +410,11 @@ type AirHour struct {
 
 // Air is air quality now and per hour for four days. Pollen is only known in Europe.
 type Air struct {
-	Fetched string    `json:"fetched_at"`
-	Now     AirHour   `json:"now"`
-	Hours   []AirHour `json:"hours"`
+	Fetched  string    `json:"fetched_at"`
+	Source   string    `json:"source,omitempty"`   // stations | model
+	Stations int       `json:"stations,omitempty"` // nearby outdoor ground sensors used for now
+	Now      AirHour   `json:"now"`
+	Hours    []AirHour `json:"hours"`
 }
 
 // PollenKinds are the pollen Open-Meteo knows (Europe only), in season order.
@@ -434,9 +439,95 @@ func (h AirHour) Pollen(kind string) *float64 {
 	return nil
 }
 
-// Air fetches air quality and pollen.
+// AirHourEmpty reports a zero-filled or missing air-quality slot. On Earth,
+// tropospheric ozone, PM2.5, PM10 and European AQI are never all zero at once;
+// Open-Meteo's CAMS Europe feed occasionally serves all-zero slots during outages.
+func AirHourEmpty(h AirHour) bool {
+	return ptrVal(h.AQI) <= 0 && ptrVal(h.PM25) <= 0 && ptrVal(h.PM10) <= 0 && ptrVal(h.Ozone) <= 0
+}
+
+func ptrVal(p *float64) float64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+func clearAirMetrics(h *AirHour) {
+	h.AQI, h.PM25, h.PM10, h.Ozone = nil, nil, nil, nil
+}
+
+// Air fetches air quality and pollen. When Open-Meteo's regional CAMS Europe
+// feed returns zero-filled outage slots, it falls back to CAMS Global. When
+// nearby outdoor ground sensors exist on Sensor.Community, their median PM2.5
+// and PM10 readings replace the coarse model estimate for "now".
 func (c *Client) Air(ctx context.Context, lat, lon float64) (*Air, error) {
-	vars := "european_aqi,pm2_5,pm10,ozone,alder_pollen,birch_pollen,grass_pollen,mugwort_pollen,olive_pollen,ragweed_pollen"
+	a, err := c.fetchOpenMeteoAir(ctx, lat, lon, "", true)
+	if err != nil {
+		return nil, err
+	}
+	// Strip zero-filled outage slots so broken model data is never reported as "0 Good".
+	if AirHourEmpty(a.Now) {
+		clearAirMetrics(&a.Now)
+	}
+	today := ""
+	if len(a.Now.Time) >= 10 {
+		today = a.Now.Time[:10]
+	}
+	needsGlobal := a.Now.AQI == nil
+	for i := range a.Hours {
+		if AirHourEmpty(a.Hours[i]) {
+			clearAirMetrics(&a.Hours[i])
+		}
+		if a.Hours[i].AQI == nil && (today == "" || a.Hours[i].Time >= today) {
+			needsGlobal = true
+		}
+	}
+	if a.Now.AQI != nil {
+		a.Source = "model"
+	}
+	if needsGlobal {
+		if g, err := c.fetchOpenMeteoAir(ctx, lat, lon, "cams_global", false); err == nil {
+			mergeAirFallback(a, g)
+		}
+	}
+	if pm25, pm10, n, ok := c.sensorCommunity(ctx, lat, lon); ok {
+		aqi := EuropeanAQI(pm25, pm10, a.Now.Ozone)
+		a.Now.AQI = &aqi
+		if pm25 != nil {
+			a.Now.PM25 = pm25
+		}
+		if pm10 != nil {
+			a.Now.PM10 = pm10
+		}
+		a.Source = "stations"
+		a.Stations = n
+		if len(a.Now.Time) >= 13 {
+			curHour := a.Now.Time[:13]
+			for i := range a.Hours {
+				if len(a.Hours[i].Time) >= 13 && a.Hours[i].Time[:13] == curHour {
+					v := aqi
+					a.Hours[i].AQI = &v
+					if pm25 != nil {
+						p := *pm25
+						a.Hours[i].PM25 = &p
+					}
+					if pm10 != nil {
+						p := *pm10
+						a.Hours[i].PM10 = &p
+					}
+				}
+			}
+		}
+	}
+	return a, nil
+}
+
+func (c *Client) fetchOpenMeteoAir(ctx context.Context, lat, lon float64, domain string, withPollen bool) (*Air, error) {
+	vars := "european_aqi,pm2_5,pm10,ozone"
+	if withPollen {
+		vars += ",alder_pollen,birch_pollen,grass_pollen,mugwort_pollen,olive_pollen,ragweed_pollen"
+	}
 	q := url.Values{}
 	q.Set("latitude", coord(lat))
 	q.Set("longitude", coord(lon))
@@ -445,6 +536,9 @@ func (c *Client) Air(ctx context.Context, lat, lon float64) (*Air, error) {
 	q.Set("timezone", "auto")
 	q.Set("forecast_days", "4")
 	q.Set("past_days", "1")
+	if domain != "" {
+		q.Set("domains", domain)
+	}
 	var body struct {
 		Current struct {
 			Time  string   `json:"time"`
@@ -477,12 +571,219 @@ func (c *Client) Air(ctx context.Context, lat, lon float64) (*Air, error) {
 	for i, t := range h.Time {
 		a.Hours = append(a.Hours, AirHour{Time: t, AQI: h.AQI.at(i), PM25: h.PM25.at(i), PM10: h.PM10.at(i), Ozone: h.Ozone.at(i),
 			Alder: h.Alder.at(i), Birch: h.Birch.at(i), Grass: h.Grass.at(i), Mugwort: h.Mugwort.at(i), Olive: h.Olive.at(i), Ragweed: h.Ragweed.at(i)})
-		if t[:13] == a.Now.Time[:min(13, len(a.Now.Time))] {
+		if len(t) >= 13 && len(a.Now.Time) >= 13 && t[:13] == a.Now.Time[:13] {
 			cur := a.Hours[len(a.Hours)-1]
 			a.Now.Alder, a.Now.Birch, a.Now.Grass, a.Now.Mugwort, a.Now.Olive, a.Now.Ragweed = cur.Alder, cur.Birch, cur.Grass, cur.Mugwort, cur.Olive, cur.Ragweed
 		}
 	}
 	return a, nil
+}
+
+func mergeAirFallback(dst, src *Air) {
+	if dst == nil || src == nil {
+		return
+	}
+	if dst.Now.AQI == nil && !AirHourEmpty(src.Now) {
+		dst.Now.AQI, dst.Now.PM25, dst.Now.PM10, dst.Now.Ozone = src.Now.AQI, src.Now.PM25, src.Now.PM10, src.Now.Ozone
+		if dst.Now.Time == "" {
+			dst.Now.Time = src.Now.Time
+		}
+		if dst.Source == "" {
+			dst.Source = "model"
+		}
+	}
+	byTime := make(map[string]AirHour, len(src.Hours))
+	for _, h := range src.Hours {
+		if !AirHourEmpty(h) {
+			byTime[h.Time] = h
+		}
+	}
+	for i := range dst.Hours {
+		if dst.Hours[i].AQI != nil {
+			continue
+		}
+		if gh, ok := byTime[dst.Hours[i].Time]; ok {
+			dst.Hours[i].AQI, dst.Hours[i].PM25, dst.Hours[i].PM10, dst.Hours[i].Ozone = gh.AQI, gh.PM25, gh.PM10, gh.Ozone
+		}
+	}
+}
+
+// sensorCommunity reads live outdoor particulate sensors within 15 km from
+// Sensor.Community (free, no key). Best-effort with a short timeout; returns
+// ok=false when unavailable or no valid outdoor sensors are nearby.
+func (c *Client) sensorCommunity(ctx context.Context, lat, lon float64) (pm25, pm10 *float64, stations int, ok bool) {
+	if SensorCommunityURL == "" {
+		return nil, nil, 0, false
+	}
+	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	endpoint := fmt.Sprintf("%s/area=%.4f,%.4f,15", strings.TrimRight(SensorCommunityURL, "/"), lat, lon)
+	req, err := http.NewRequestWithContext(sctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, nil, 0, false
+	}
+	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept", "application/json")
+	res, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, nil, 0, false
+	}
+	defer res.Body.Close()
+	if res.StatusCode >= 400 {
+		return nil, nil, 0, false
+	}
+	var rows []struct {
+		Timestamp string `json:"timestamp"`
+		Sensor    struct {
+			ID int64 `json:"id"`
+		} `json:"sensor"`
+		Location struct {
+			Indoor int `json:"indoor"`
+		} `json:"location"`
+		Values []struct {
+			Type  string `json:"value_type"`
+			Value any    `json:"value"`
+		} `json:"sensordatavalues"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&rows); err != nil {
+		return nil, nil, 0, false
+	}
+	type acc struct {
+		p25Sum, p10Sum float64
+		p25N, p10N     int
+	}
+	bySensor := map[int64]*acc{}
+	cutoff := time.Now().UTC().Add(-2 * time.Hour)
+	for _, r := range rows {
+		if r.Location.Indoor != 0 || r.Sensor.ID == 0 {
+			continue
+		}
+		if r.Timestamp != "" {
+			if ts, err := time.Parse("2006-01-02 15:04:05", r.Timestamp); err == nil && ts.Before(cutoff) {
+				continue
+			}
+		}
+		for _, v := range r.Values {
+			if v.Type != "P2" && v.Type != "P1" {
+				continue
+			}
+			val, valid := parseAnyFloat(v.Value)
+			if !valid {
+				continue
+			}
+			if v.Type == "P2" && val > 0 && val < 500 {
+				a := bySensor[r.Sensor.ID]
+				if a == nil {
+					a = &acc{}
+					bySensor[r.Sensor.ID] = a
+				}
+				a.p25Sum += val
+				a.p25N++
+			} else if v.Type == "P1" && val > 0 && val < 1000 {
+				a := bySensor[r.Sensor.ID]
+				if a == nil {
+					a = &acc{}
+					bySensor[r.Sensor.ID] = a
+				}
+				a.p10Sum += val
+				a.p10N++
+			}
+		}
+	}
+	var p25Vals, p10Vals []float64
+	for _, a := range bySensor {
+		if a.p25N == 0 && a.p10N == 0 {
+			continue
+		}
+		var s25, s10 float64
+		if a.p25N > 0 {
+			s25 = a.p25Sum / float64(a.p25N)
+		}
+		if a.p10N > 0 {
+			s10 = a.p10Sum / float64(a.p10N)
+		}
+		// Reject physically impossible readings (PM10 must include PM2.5).
+		if a.p25N > 0 && a.p10N > 0 && s10 < s25*0.75 {
+			continue
+		}
+		if a.p25N > 0 {
+			p25Vals = append(p25Vals, s25)
+		}
+		if a.p10N > 0 {
+			p10Vals = append(p10Vals, s10)
+		}
+		stations++
+	}
+	if stations == 0 || (len(p25Vals) == 0 && len(p10Vals) == 0) {
+		return nil, nil, 0, false
+	}
+	if len(p25Vals) > 0 {
+		v := math.Round(median(p25Vals)*10) / 10
+		pm25 = &v
+	}
+	if len(p10Vals) > 0 {
+		v := math.Round(median(p10Vals)*10) / 10
+		pm10 = &v
+	}
+	return pm25, pm10, stations, true
+}
+
+func parseAnyFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, !math.IsNaN(x) && !math.IsInf(x, 0)
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	}
+	return 0, false
+}
+
+func median(xs []float64) float64 {
+	sort.Float64s(xs)
+	m := len(xs) / 2
+	if len(xs)%2 == 1 {
+		return xs[m]
+	}
+	return (xs[m-1] + xs[m]) / 2
+}
+
+type aqiBreak struct{ conc, idx float64 }
+
+// EEA European Air Quality Index (revised 2025 WHO-aligned thresholds, matching Open-Meteo).
+var (
+	eaqiPM25  = []aqiBreak{{0, 0}, {5, 20}, {15, 40}, {50, 60}, {90, 80}, {140, 100}}
+	eaqiPM10  = []aqiBreak{{0, 0}, {15, 20}, {45, 40}, {150, 60}, {250, 80}, {400, 100}}
+	eaqiOzone = []aqiBreak{{0, 0}, {60, 20}, {100, 40}, {120, 60}, {160, 80}, {180, 100}}
+)
+
+func interpAQI(val float64, bs []aqiBreak) float64 {
+	if val <= 0 {
+		return 0
+	}
+	for i := 1; i < len(bs); i++ {
+		if val <= bs[i].conc {
+			return bs[i-1].idx + (val-bs[i-1].conc)/(bs[i].conc-bs[i-1].conc)*(bs[i].idx-bs[i-1].idx)
+		}
+	}
+	a, b := bs[len(bs)-2], bs[len(bs)-1]
+	return b.idx + (val-b.conc)/(b.conc-a.conc)*(b.idx-a.idx)
+}
+
+// EuropeanAQI computes the European AQI from PM2.5, PM10 and ozone (µg/m³),
+// taking the worst pollutant sub-index and rounding to a whole number.
+func EuropeanAQI(pm25, pm10, ozone *float64) float64 {
+	best := 0.0
+	if pm25 != nil {
+		best = math.Max(best, interpAQI(*pm25, eaqiPM25))
+	}
+	if pm10 != nil {
+		best = math.Max(best, interpAQI(*pm10, eaqiPM10))
+	}
+	if ozone != nil {
+		best = math.Max(best, interpAQI(*ozone, eaqiOzone))
+	}
+	return math.Round(best)
 }
 
 // DayMax is the highest value of each pollen kind and of the AQI on a date.
@@ -491,11 +792,15 @@ func (a *Air) DayMax(date string) (aqi *float64, pollen map[string]float64) {
 	if a == nil {
 		return nil, pollen
 	}
+	if strings.HasPrefix(a.Now.Time, date) && a.Now.AQI != nil && !AirHourEmpty(a.Now) {
+		v := *a.Now.AQI
+		aqi = &v
+	}
 	for _, h := range a.Hours {
 		if !strings.HasPrefix(h.Time, date) {
 			continue
 		}
-		if h.AQI != nil && (aqi == nil || *h.AQI > *aqi) {
+		if h.AQI != nil && !AirHourEmpty(h) && (aqi == nil || *h.AQI > *aqi) {
 			v := *h.AQI
 			aqi = &v
 		}
